@@ -1,0 +1,135 @@
+---
+title: "Final_Project_EDA_Cleaned"
+author: "Clara Smith"
+date: "2024-04-23"
+output: html_document
+---
+
+```{r}
+# Load in every package
+library(tidyverse)
+library(VIM)
+library(gmodels)
+library(C50)
+
+# load in lending club, and examine its structure
+lending_club <- read.csv("LendingClub_Data.csv", stringsAsFactors=TRUE) %>% print()
+str(lending_club)
+
+
+# view the percent proportions of all categories of loan_status
+# countNA is a function from the VIM package
+countNA(lending_club$total_bal_il) / 887379
+
+# count the missing values in the dataset
+countNA(lending_club)
+```
+
+```{r}
+# Wrangle the legacy loans into their classified categories
+lending_club$loan_status[lending_club$loan_status == "Does not meet the credit policy. Status:Charged Off"] = "Charged Off"
+lending_club$loan_status[lending_club$loan_status == "Does not meet the credit policy. Status:Fully Paid"] = "Fully Paid"
+
+table(lending_club$loan_status)
+
+# use dplyr to filter out any na values, correct dollar amounts, and select the target variables as determined by the excel dictionary
+lend_filter <- lending_club %>% 
+  select(loan_status, addr_state, annual_inc, application_type, "mth_coll_12" = collections_12_mths_ex_med, delinq_2yrs, dti,
+         emp_length, funded_amnt, grade, home_ownership, initial_list_status, inq_last_6mths, int_rate, last_pymnt_amnt,
+         loan_amnt, open_acc, out_prncp, pub_rec, purpose, revol_bal, sub_grade, term, total_acc, total_pymnt, 
+         total_rec_int, total_rec_late_fee, total_rec_prncp, total_rev_hi_lim, acc_now_delinq, tot_coll_amt, tot_cur_bal) %>%
+  mutate(annual_inc = ifelse(is.na(annual_inc), round(mean(annual_inc, na.rm=TRUE), digits=0), annual_inc)) %>% 
+  mutate(mth_coll_12 = ifelse(is.na(annual_inc), round(mean(annual_inc, na.rm=TRUE), digits=0), annual_inc)) %>% 
+  mutate(delinq_2yrs = ifelse(is.na(delinq_2yrs), round(mean(delinq_2yrs, na.rm=TRUE), digits=0), delinq_2yrs)) %>% 
+  mutate(inq_last_6mths = ifelse(is.na(inq_last_6mths), round(mean(inq_last_6mths, na.rm=TRUE), digits=0), inq_last_6mths)) %>% 
+  mutate(open_acc = ifelse(is.na(open_acc), round(mean(open_acc, na.rm=TRUE), digits=0), open_acc)) %>% 
+  mutate(pub_rec = ifelse(is.na(pub_rec), round(mean(pub_rec, na.rm=TRUE), digits=0), pub_rec)) %>%
+  mutate(total_acc = ifelse(is.na(total_acc), mean(total_acc, na.rm=TRUE), total_acc)) %>% 
+  mutate(total_pymnt = round(total_pymnt, digits=2)) %>% 
+  mutate(total_rec_late_fee = round(total_rec_late_fee, digits=2)) %>%
+  mutate(total_rev_hi_lim = ifelse(is.na(total_rev_hi_lim), round(mean(total_rev_hi_lim, na.rm=TRUE), digits=0), total_rev_hi_lim)) %>%
+  mutate(acc_now_delinq = ifelse(is.na(acc_now_delinq), round(mean(acc_now_delinq, na.rm=TRUE), digits=0), acc_now_delinq)) %>% 
+  mutate(tot_coll_amt = ifelse(is.na(tot_coll_amt), round(mean(tot_coll_amt, na.rm=TRUE), digits=0), tot_coll_amt)) %>% 
+  mutate(tot_cur_bal = ifelse(is.na(tot_cur_bal), round(mean(tot_cur_bal, na.rm=TRUE), digits=0), tot_cur_bal)) %>% print()
+
+# count the NAs
+countNA(lend_filter)
+```
+
+```{r}
+# mutate loan_status such that every observation is either "Not_Default", or "Default"
+lf_combined <- lend_filter %>% mutate(loan_status = ifelse(!(loan_status %in% c("Charged Off", "Default")), "Not_Default", "Default")) %>% mutate(loan_status = factor(loan_status))
+
+prop.table(table(lend_filter$loan_status))
+prop.table(table(lf_combined$loan_status))
+```
+
+```{r}
+# examine the structure of lf_combined
+str(lf_combined)
+887379 * 0.25 # 221845
+887379 * 0.75 # 665534.2
+
+# set a seed, and generate 665534 random numbers between 0 and 887379
+set.seed(1223)
+train_sample <- sample(887379, 665534)
+
+# split the data between 75 - 25
+lf_train <- lf_combined[train_sample, ]
+lf_test <- lf_combined[-train_sample, ]
+
+# check to see if the proportions of default and not default are balanced
+prop.table(table(lf_train$loan_status))
+prop.table(table(lf_test$loan_status))
+```
+```{r}
+# train the C5.0 model using loan_status as the target variable, and every other variable as a predictor
+loan_model <- C5.0(loan_status ~ ., data = lf_train)
+loan_model
+
+# print a detailed summary of the loan model
+summary(loan_model)$
+
+
+# save a small portion of the resulting tree in an image, for the sake of viewing
+png("decision_tree11.png", width = 22, height = 8, units = "in", res = 300)
+plot(loan_model, subtree=11)
+dev.off()
+```
+
+
+```{r}
+# train a second model, this time enabling rule-based decisions with rules=TRUE
+loan_model_rules <- C5.0(loan_status ~ ., data = lf_train, rules=TRUE)
+loan_model_rules
+
+summary(loan_model_rules)
+```
+
+
+```{r}
+loan_model_pred <- predict(loan_model, lf_test) # Create predictions based upon the unseen testing data
+loan_model_pred
+CrossTable(lf_test$loan_status, loan_model_pred, # a cross table shows the proportions of type I and type II errors
+           prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE,
+           dnn = c("Actual default", "predicted default"))
+```
+
+
+```{r}
+# create and  train a model that utilizes a ten-trial adaptive boost technique in an attempt to improve model accuracy
+loan_model10 <- C5.0(loan_status ~ ., data = lf_train,
+                     trials = 10) # DO NOT PRESS
+loan_model10
+summary(loan_model10)
+```
+
+```{r}
+# create a prediction based upon the adaptive boosted model and the testing data. 
+# it is notable that performance is worse than the non-boosted datasets 
+loan_model10_pred <- predict(loan_model10, lf_test)
+CrossTable(lf_test$loan_status, loan_model10_pred,
+           prop.chisq = FALSE, prop.c = FALSE, prop.r = FALSE,
+           dnn = c("Actual default", "predicted default"))
+```
+
